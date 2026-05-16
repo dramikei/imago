@@ -1,0 +1,64 @@
+# --- Build artifacts ---
+/bin/
+/dist/
+/build/
+imago-api
+imago-worker
+imago-migrate
+*.exe
+*.test
+*.out
+
+# --- Go ---
+# Test + coverage
+coverage.out
+coverage.html
+*.cover
+*.prof
+*.pprof
+# Go workspace files (per-developer)
+go.work
+go.work.sum
+
+# --- Secrets & env ---
+.env
+.env.*
+!deploy/.env.example
+*.pem
+*.key
+
+# --- Logs ---
+logs/
+*.log
+
+# --- Docker / compose volumes ---
+deploy/data/
+deploy/volumes/
+
+# --- Editor / IDE ---
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# --- macOS ---
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# --- Linux ---
+*.tmp
+.~lock.*
+
+# --- Windows ---
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# --- Project-specific scratch ---
+tmp/
+scratch/
+sample.jpg
+sample.png
+*.bak

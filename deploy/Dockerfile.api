@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1.7
+FROM golang:1.23-bookworm AS build
+WORKDIR /src
+
+# Cache deps
+COPY go.mod go.sum* ./
+RUN go mod download
+
+COPY . .
+
+# Generate Ent code in case the user hasn't.
+RUN go run -mod=mod entgo.io/ent/cmd/ent generate --feature sql/upsert,sql/modifier ./internal/ent/schema
+
+# Build the API binary. CGO not needed for API (it doesn't link libvips).
+ENV CGO_ENABLED=0 GOOS=linux
+RUN go build -trimpath -ldflags="-s -w" -o /out/imago-api ./cmd/api
+
+FROM gcr.io/distroless/base-debian12
+COPY --from=build /out/imago-api /imago-api
+COPY deploy/config.yaml /etc/imago/config.yaml
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/imago-api"]
+CMD ["--config", "/etc/imago/config.yaml"]

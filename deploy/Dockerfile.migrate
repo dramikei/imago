@@ -1,0 +1,19 @@
+# syntax=docker/dockerfile:1.7
+FROM golang:1.23-bookworm AS build
+WORKDIR /src
+
+COPY go.mod go.sum* ./
+RUN go mod download
+COPY . .
+
+RUN go run -mod=mod entgo.io/ent/cmd/ent generate --feature sql/upsert,sql/modifier ./internal/ent/schema
+
+ENV CGO_ENABLED=0 GOOS=linux
+RUN go build -trimpath -ldflags="-s -w" -o /out/imago-migrate ./cmd/migrate
+
+FROM gcr.io/distroless/base-debian12
+COPY --from=build /out/imago-migrate /imago-migrate
+COPY deploy/config.yaml /etc/imago/config.yaml
+USER nonroot:nonroot
+ENTRYPOINT ["/imago-migrate"]
+CMD ["--config", "/etc/imago/config.yaml"]

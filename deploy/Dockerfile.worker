@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1.7
+# Worker image: needs libvips at compile AND runtime (bimg uses CGO).
+FROM golang:1.23-bookworm AS build
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libvips-dev pkg-config && rm -rf /var/lib/apt/lists/*
+
+COPY go.mod go.sum* ./
+RUN go mod download
+COPY . .
+
+RUN go run -mod=mod entgo.io/ent/cmd/ent generate --feature sql/upsert,sql/modifier ./internal/ent/schema
+
+ENV CGO_ENABLED=1 GOOS=linux
+RUN go build -trimpath -ldflags="-s -w" -o /out/imago-worker ./cmd/worker
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libvips42 ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/imago-worker /imago-worker
+COPY deploy/config.yaml /etc/imago/config.yaml
+ENTRYPOINT ["/imago-worker"]
+CMD ["--config", "/etc/imago/config.yaml"]
