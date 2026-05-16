@@ -3,6 +3,22 @@
 Production-grade Go backend that converts JPG ↔ PNG via Temporal, with JWT auth,
 RBAC quotas, rolling-24h limits, MinIO storage, and live WebSocket progress.
 
+## Highlights
+
+- **Constructor-injected DI with [`go.uber.org/fx`](https://pkg.go.dev/go.uber.org/fx)** — every dependency (Postgres pool, Mongo client, Redis, MinIO, Temporal client, JWT manager, validators, handlers) is declared as a provider in [internal/app/common.go](internal/app/common.go) and assembled at startup. Lifecycle hooks (`fx.Hook{OnStart, OnStop}`) guarantee graceful shutdown of every resource — connection pools drained, Mongo disconnected, Sentry flushed — in the reverse order they came up. No global state, no init-order land mines.
+- **Two binaries, one wiring graph** — [cmd/api](cmd/api) and [cmd/worker](cmd/worker) compose `app.Common` with either [internal/apiapp](internal/apiapp) or [internal/workerapp](internal/workerapp). The API binary is 71 MB and intentionally does **not** transitively pull in `libvips`/CGO, so it builds on a clean Go toolchain.
+- **Durable workflows via Temporal** — [ConvertImageWorkflow](internal/temporal/workflows/convert.go) breaks the pipeline into download → convert → upload → metadata → finalize, each its own activity with retry policy (3 attempts, exponential backoff). Worker crashes mid-conversion resume from the last completed activity instead of starting over.
+- **Atomic Redis Lua for quotas** — [rollingQuotaScript](internal/redisx/quota.go) does `ZREMRANGEBYSCORE` + `ZCARD` + conditional `ZADD` + `PEXPIRE` in a single round-trip, so a burst of concurrent uploads can't race past the daily limit. The same pattern in [acquireScript](internal/redisx/concurrency.go) gives a fail-closed parallelism semaphore with a 10-minute TTL safety net.
+- **Refresh-token chains** — every refresh issues an opaque 256-bit token alongside a chain ID. Logout, role change, or detected reuse revokes the chain, invalidating every descendant token at once. Implemented in [internal/auth/refresh.go](internal/auth/refresh.go) with `GETDEL`-based single-use semantics.
+- **Single-use WS tickets** — JWTs never appear in WebSocket URLs or access logs. The client POSTs `/ws/ticket`, gets a 30-second one-shot token, then connects; the server `GETDEL`s the ticket on upgrade. See [internal/redisx/wsticket.go](internal/redisx/wsticket.go) and [internal/ws/hub.go](internal/ws/hub.go).
+- **Zap multi-sink with a custom `zapcore.Core`** — [internal/logger/db_core.go](internal/logger/db_core.go) batches log entries in memory and bulk-inserts via Ent (`AuditLog.CreateBulk`) on a flush ticker. [internal/logger/ecs.go](internal/logger/ecs.go) implements a custom `zapcore.Encoder` that emits Elastic Common Schema JSON for Datadog/Filebeat scraping. Console, file (lumberjack rotation), DB, and ECS sinks toggle independently via config.
+- **Generics-based validation middleware** — `middleware.BindJSON[T]` / `BindQuery[T]` ([internal/httpx/middleware/validate.go](internal/httpx/middleware/validate.go)) hides Gin's binding + `go-playground/validator` plumbing behind a typed wrapper, so handlers stay one-liners: `req, ok := middleware.BindJSON[dto.SignupRequest](c); if !ok { return }`. Validation errors come back as structured JSON listing `field`/`rule`/`param` triples.
+- **Ent + Atlas schema management** — entity schemas in [internal/ent/schema](internal/ent/schema) generate a strongly-typed client, with versioned Atlas migrations as the production path and idempotent `Schema.Create` for dev. The migrate binary also seeds an admin user from env on first boot.
+- **MIME sniffing, not header trusting** — [conversion.detectFormat](internal/conversion/service.go) reads the first 512 bytes through `http.DetectContentType` so clients can't forge a JPG by sending `Content-Type: image/jpeg`.
+- **Workflow-deterministic semaphore release** — concurrency slots are released inside the workflow's `defer` using `workflow.NewDisconnectedContext`, so cancellation can't leak slots and a worker crash is caught by the Redis TTL.
+- **`http.MaxBytesReader` upload cap** — multipart bodies are wrapped at the middleware layer ([httpx/router.go](internal/httpx/router.go)) so oversize uploads short-circuit before any allocation.
+- **Tested with `miniredis`** — Redis Lua scripts, ticket round-trips, and refresh-token chain revocation all run against an in-process Redis in unit tests — no Docker required for `go test ./...`.
+
 ## Stack
 
 | Concern        | Choice                                                            |
@@ -25,28 +41,70 @@ RBAC quotas, rolling-24h limits, MinIO storage, and live WebSocket progress.
 ## Layout
 
 ```
-cmd/api        — HTTP server entrypoint (fx)
-cmd/worker     — Temporal worker entrypoint (fx)
-cmd/migrate    — One-shot schema migration + admin seeding
-
-internal/app             — fx modules (Common, API, Worker)
-internal/config          — Viper-backed Config struct
-internal/logger          — Zap multi-sink (console/file/DB/ECS)
-internal/sentryx         — Sentry init + Gin middleware
-internal/auth            — JWT, bcrypt, refresh tokens, RBAC
-internal/redisx          — quota (Lua), concurrency, ws-tickets, pub/sub
-internal/storage         — MinIO client wrapper
-internal/mongox          — Mongo client + job-metadata repo
-internal/entdb           — Postgres pool + Ent client + audit-log sink writer
-internal/ent             — Ent schemas (run `go generate` to produce the client)
-internal/httpx           — Gin engine + router + middleware + handlers + DTOs
-internal/conversion      — Submit() service (quota → upload → workflow start)
-internal/temporal        — Temporal client, worker, workflows, activities
-internal/ws              — gorilla/websocket hub bridging Redis → clients
-internal/user            — Signup/Signin/ChangeRole service
-
-deploy/                  — Dockerfiles, docker-compose, default config, .env.example
-api/docs/                — swag-generated OpenAPI (stub included; regenerate with `scripts/swag.sh`)
+imago/
+├── cmd/
+│   ├── api/main.go                  # HTTP server entrypoint (fx)
+│   ├── worker/main.go               # Temporal worker entrypoint (fx)
+│   └── migrate/main.go              # one-shot schema migration + admin seed
+│
+├── internal/
+│   ├── app/common.go                # shared fx providers (db, redis, s3, …)
+│   ├── apiapp/module.go             # API-only fx module (no CGO/libvips)
+│   ├── workerapp/module.go          # worker-only fx module (pulls bimg)
+│   │
+│   ├── config/config.go             # Viper-backed Config struct
+│   ├── logger/
+│   │   ├── logger.go                # zapcore.Tee builder
+│   │   ├── db_core.go               # batched Postgres sink
+│   │   └── ecs.go                   # Elastic Common Schema encoder
+│   ├── sentryx/sentry.go            # Sentry init + Gin middleware + Zap hook
+│   │
+│   ├── auth/
+│   │   ├── jwt.go                   # HS256 access tokens
+│   │   ├── password.go              # bcrypt hash/verify
+│   │   ├── refresh.go               # Redis-backed refresh-token chains
+│   │   └── rbac.go                  # Role enum + helpers
+│   │
+│   ├── redisx/
+│   │   ├── quota.go                 # rolling-24h Lua script
+│   │   ├── concurrency.go           # parallelism semaphore (Lua)
+│   │   ├── wsticket.go              # single-use ws ticket store
+│   │   └── pubsub.go                # progress publish/subscribe
+│   │
+│   ├── storage/s3.go                # MinIO client wrapper
+│   ├── mongox/
+│   │   ├── client.go                # Mongo Connect + Ping
+│   │   └── metadata.go              # job_metadata repo
+│   ├── entdb/
+│   │   ├── client.go                # Postgres pool + Ent client
+│   │   └── auditlog_writer.go       # logger.DBWriter implementation
+│   ├── ent/                         # generated client (run `go generate`)
+│   │   └── schema/                  # User, Job, AuditLog schemas
+│   │
+│   ├── httpx/
+│   │   ├── server.go                # http.Server lifecycle hook
+│   │   ├── router.go                # /api/v1 routes + Swagger
+│   │   ├── middleware/              # auth, rbac, validate, recovery, …
+│   │   ├── handlers/                # auth, admin, conversion, ws, health
+│   │   └── dto/                     # request/response structs
+│   │
+│   ├── conversion/service.go        # Submit(): quota → upload → workflow
+│   ├── temporal/
+│   │   ├── client.go                # Temporal SDK client
+│   │   ├── workflows/convert.go     # ConvertImageWorkflow
+│   │   └── activities/activities.go # bimg-backed conversion activities
+│   ├── ws/hub.go                    # gorilla/websocket ↔ Redis bridge
+│   └── user/service.go              # Signup, Signin, ChangeRole
+│
+├── api/docs/docs.go                 # swag-generated OpenAPI (regen via scripts/swag.sh)
+├── deploy/
+│   ├── Dockerfile.api               # distroless, no CGO
+│   ├── Dockerfile.worker            # libvips42 runtime for bimg
+│   ├── Dockerfile.migrate           # one-shot migrator
+│   ├── docker-compose.yml           # postgres, mongo, redis, minio, temporal, …
+│   ├── config.yaml                  # default config
+│   └── .env.example                 # required env overrides
+└── scripts/swag.sh                  # regenerate Swagger docs
 ```
 
 ## First-time setup
